@@ -1,186 +1,172 @@
+"""Streamlit inference app for the persisted monthly GRU gold-price model."""
+
+from __future__ import annotations
+
+import json
+
 import joblib
-import matplotlib.pyplot as plt
-import numpy as np
 import pandas as pd
 import streamlit as st
-from pathlib import Path
-from sklearn.linear_model import Ridge
-from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 
-FEATURE_COLUMNS = [
-    'close_lag_1', 'close_lag_2', 'close_lag_3', 'close_lag_5', 'close_lag_7',
-    'close_lag_14', 'close_lag_21', 'close_lag_30',
-    'return_lag_1', 'return_lag_2', 'return_lag_3', 'return_lag_5', 'return_lag_7',
-    'return_lag_14', 'return_lag_21',
-    'delta_lag_1', 'delta_lag_7', 'delta_lag_14', 'delta_lag_21',
-    'ma_7', 'ma_14', 'ma_21', 'ma_30', 'ma_60',
-    'std_7', 'std_14', 'std_21', 'std_30',
-    'min_21', 'max_21', 'range_21',
-    'ema_7', 'ema_14', 'ema_21',
-    'mom_7', 'mom_14', 'mom_21',
-    'weekday', 'month'
-]
-
-MODEL_DIR = Path("model")
-MODEL_PATH = MODEL_DIR / "ridge_model.pkl"
-DATA_PATH = Path("gold.csv")
-SELECTED_TARGET = "raw_close"
-NOTEBOOK_TEST_METRICS = {
-    "MAE": 27.984202,
-    "RMSE": 47.526323,
-    "R2": 0.997731,
-}
+from gru_pipeline import (
+    MODEL_DIR,
+    RESULTS_DIR,
+    TARGET_COLUMN,
+    forecast_sequence,
+    load_monthly_dataset,
+)
 
 
-def build_features(data: pd.DataFrame) -> pd.DataFrame:
-    data = data.copy()
-    lags = [1, 2, 3, 5, 7, 14, 21, 30]
-    for lag in lags:
-        data[f"close_lag_{lag}"] = data["close"].shift(lag)
-        data[f"return_lag_{lag}"] = data["close"].pct_change(lag)
-        data[f"delta_lag_{lag}"] = data["close"].diff(lag)
-
-    windows = [7, 14, 21, 30, 60]
-    for w in windows:
-        data[f"ma_{w}"] = data["close"].rolling(w).mean()
-        data[f"std_{w}"] = data["close"].rolling(w).std()
-        data[f"min_{w}"] = data["close"].rolling(w).min()
-        data[f"max_{w}"] = data["close"].rolling(w).max()
-        data[f"range_{w}"] = data[f"max_{w}"] - data[f"min_{w}"]
-        data[f"ema_{w}"] = data["close"].ewm(span=w, adjust=False).mean()
-        data[f"mom_{w}"] = data["close"] / data["close"].shift(w) - 1
-
-    data["weekday"] = data["date"].dt.weekday
-    data["month"] = data["date"].dt.month
-    return data
-
-
+@st.cache_data
 def load_data() -> pd.DataFrame:
-    if not DATA_PATH.exists():
-        raise FileNotFoundError(f"Dataset not found: {DATA_PATH}")
-
-    df = pd.read_csv(DATA_PATH)
-    df["date"] = pd.to_datetime(df["date"])
-    df = df.sort_values("date").reset_index(drop=True)
-    return df
+    return load_monthly_dataset()
 
 
-def prepare_training_data(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    df_features = build_features(df)
-    df_features[SELECTED_TARGET] = df["close"].shift(-1)
-    df_features_clean = df_features.dropna().reset_index(drop=True)
+@st.cache_resource
+def load_artifacts():
+    try:
+        import tensorflow as tf
+    except ModuleNotFoundError as error:
+        raise RuntimeError("TensorFlow belum terpasang. Instal requirements proyek terlebih dahulu.") from error
 
-    n = len(df_features_clean)
-    train_end = int(n * 0.70)
-    val_end = int(n * 0.85)
+    required_paths = [
+        MODEL_DIR / "gru_model.keras",
+        MODEL_DIR / "feature_scaler.joblib",
+        MODEL_DIR / "target_scaler.joblib",
+        MODEL_DIR / "gru_metadata.json",
+    ]
+    absent = [path.name for path in required_paths if not path.exists()]
+    if absent:
+        raise FileNotFoundError(
+            "Artefak GRU belum tersedia: " + ", ".join(absent) + ". Jalankan train_gru_model.py terlebih dahulu."
+        )
 
-    train = df_features_clean.iloc[:train_end].copy()
-    val = df_features_clean.iloc[train_end:val_end].copy()
-    test = df_features_clean.iloc[val_end:].copy()
-    train_val = pd.concat([train, val], ignore_index=True)
-
-    return train_val, test, df_features, df_features_clean
-
-
-def train_model(df: pd.DataFrame) -> Ridge:
-    train_val, test, _, _ = prepare_training_data(df)
-    model = Ridge(alpha=10.0)
-    model.fit(train_val[FEATURE_COLUMNS], train_val[SELECTED_TARGET])
-    return model
-
-
-def save_model(model: Ridge) -> None:
-    MODEL_DIR.mkdir(parents=True, exist_ok=True)
-    joblib.dump(model, MODEL_PATH)
-
-
-def load_model() -> Ridge | None:
-    if MODEL_PATH.exists():
-        return joblib.load(MODEL_PATH)
-    return None
+    metadata = json.loads((MODEL_DIR / "gru_metadata.json").read_text(encoding="utf-8"))
+    return (
+        tf.keras.models.load_model(MODEL_DIR / "gru_model.keras", compile=False),
+        joblib.load(MODEL_DIR / "feature_scaler.joblib"),
+        joblib.load(MODEL_DIR / "target_scaler.joblib"),
+        metadata,
+    )
 
 
-def get_model(df: pd.DataFrame) -> Ridge:
-    model = load_model()
-    if model is not None:
-        return model
+@st.cache_data
+def load_experiment_results() -> tuple[pd.DataFrame, pd.DataFrame]:
+    metrics_path = RESULTS_DIR / "scenario_metrics.csv"
+    predictions_path = RESULTS_DIR / "best_test_predictions.csv"
+    if not metrics_path.exists() or not predictions_path.exists():
+        raise FileNotFoundError("Hasil eksperimen belum tersedia.")
+    return pd.read_csv(metrics_path), pd.read_csv(predictions_path, parse_dates=["date"])
 
-    model = train_model(df)
-    save_model(model)
-    return model
 
-
-def compute_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> dict[str, float]:
-    return {
-        "MAE": float(mean_absolute_error(y_true, y_pred)),
-        "RMSE": float(np.sqrt(mean_squared_error(y_true, y_pred))),
-        "R2": float(r2_score(y_true, y_pred)),
-    }
+def predict_price(model, feature_scaler, target_scaler, sequence) -> float:
+    feature_count = sequence.shape[-1]
+    scaled = feature_scaler.transform(sequence.reshape(-1, feature_count)).reshape(sequence.shape)
+    scaled_prediction = model.predict(scaled, verbose=0)
+    return float(target_scaler.inverse_transform(scaled_prediction)[0, 0])
 
 
 def main() -> None:
-    st.set_page_config(page_title="Prediksi Harga Emas", layout="wide")
-    st.title("Prediksi Harga Emas")
+    st.set_page_config(page_title="Prediksi Harga Emas Menggunakan GRU", page_icon="📈", layout="wide")
+    st.title("Prediksi Harga Emas Menggunakan GRU")
+    st.caption("Forecast satu bulan ke depan menggunakan sequence harga emas, USD, dan/atau inflasi yang sudah teramati.")
 
-    df = load_data()
-    model = get_model(df)
+    try:
+        data = load_data()
+        model, feature_scaler, target_scaler, metadata = load_artifacts()
+        scenario_metrics, test_predictions = load_experiment_results()
+    except (FileNotFoundError, RuntimeError, ValueError) as error:
+        st.error(str(error))
+        st.stop()
 
-    train_val, test, df_features, df_features_clean = prepare_training_data(df)
-    latest_feature_row = df_features.iloc[[-1]]
-    prediction = model.predict(latest_feature_row[FEATURE_COLUMNS])[0]
+    feature_columns = list(metadata["feature_columns"])
+    time_steps = int(metadata["time_steps"])
+    latest = data.iloc[-1]
+    overview_one, overview_two, overview_three, overview_four = st.columns(4)
+    overview_one.metric("Tanggal terakhir", latest["date"].strftime("%d %B %Y"))
+    overview_two.metric("Harga emas terakhir", f"USD {latest[TARGET_COLUMN]:,.2f}")
+    overview_three.metric("USD terakhir", f"{latest['usd_close']:,.2f}")
+    overview_four.metric("Inflasi terakhir", f"{latest['inflation_rate']:.4f}")
 
-    last_close = float(df["close"].iloc[-1])
-    delta_value = float(prediction - last_close)
-    delta_pct = float(delta_value / last_close * 100)
+    st.subheader("Prediksi Harga Emas Periode Berikutnya")
+    st.write(
+        f"Model terbaik: **{metadata['best_scenario']}**. Sequence memakai {time_steps} bulan berurutan "
+        f"dan fitur: {', '.join(feature_columns)}."
+    )
 
-    st.subheader("Ringkasan Dataset")
-    col1, col2, col3 = st.columns(3)
-    col1.metric("Jumlah data", f"{len(df):,}")
-    col2.metric("Tanggal awal", df["date"].min().date())
-    col3.metric("Tanggal akhir", df["date"].max().date())
+    use_new_observation = st.checkbox(
+        "Saya memiliki observasi lengkap untuk bulan setelah data terakhir",
+        help="Nilai ini adalah observasi bulan yang sudah selesai, bukan nilai untuk bulan yang akan diprediksi.",
+    )
+    observation = None
+    if use_new_observation:
+        next_observation_date = (latest["date"] + pd.offsets.MonthEnd(1)).strftime("%B %Y")
+        st.caption(f"Masukkan nilai aktual untuk {next_observation_date}. Prediksi akan dibuat untuk bulan sesudahnya.")
+        input_columns = st.columns(len(feature_columns))
+        observation = {}
+        labels = {
+            "gold_close": "Harga emas penutupan (USD)",
+            "usd_close": "USD penutupan",
+            "inflation_rate": "Tingkat inflasi",
+        }
+        for column, container in zip(feature_columns, input_columns):
+            observation[column] = container.number_input(
+                labels[column], value=float(latest[column]), format="%.4f", key=f"input_{column}"
+            )
 
-    st.markdown(f"**Harga emas terakhir:** Rp {last_close:,.2f}")
+    if st.button("Prediksi Harga", type="primary"):
+        try:
+            sequence, observation_date, prediction_date = forecast_sequence(
+                data, feature_columns, time_steps, observation
+            )
+            predicted_price = predict_price(model, feature_scaler, target_scaler, sequence)
+        except ValueError as error:
+            st.error(str(error))
+        else:
+            comparison_price = float(observation[TARGET_COLUMN]) if observation and TARGET_COLUMN in observation else float(latest[TARGET_COLUMN])
+            change = predicted_price - comparison_price
+            percentage = change / comparison_price * 100
+            direction = "NAIK" if change > 0 else "TURUN" if change < 0 else "TETAP"
+            first, second, third, fourth = st.columns(4)
+            first.metric("Harga aktual terakhir", f"USD {comparison_price:,.2f}")
+            second.metric("Harga prediksi", f"USD {predicted_price:,.2f}", delta=f"{change:+,.2f} USD")
+            third.metric("Persentase perubahan", f"{percentage:+.2f}%")
+            fourth.metric("Status", direction)
+            st.info(
+                f"Prediksi untuk **{prediction_date:%B %Y}** menggunakan observasi terakhir pada "
+                f"**{observation_date:%B %Y}**."
+            )
 
+    st.divider()
     st.subheader("Grafik Harga Emas Historis")
-    st.line_chart(df.set_index("date")["close"])
+    st.line_chart(data.set_index("date")[[TARGET_COLUMN]].rename(columns={TARGET_COLUMN: "Harga emas (USD)"}), use_container_width=True)
 
-    st.subheader("Prediksi Harga Emas Berikutnya")
-    pred_col1, pred_col2, pred_col3 = st.columns(3)
-    pred_col1.metric("Harga emas terakhir", f"Rp {last_close:,.2f}")
-    pred_col2.metric("Prediksi harga emas berikutnya", f"Rp {prediction:,.2f}", delta=f"Rp {delta_value:,.2f}")
-    pred_col3.metric("Persentase perubahan", f"{delta_pct:.3f}%")
-
-    st.subheader("Actual vs Prediction")
-    test_plot = test[["date", SELECTED_TARGET]].copy()
-    test_plot["Prediction"] = model.predict(test[FEATURE_COLUMNS])
-    test_plot = test_plot.rename(columns={SELECTED_TARGET: "Actual"})
-
-    fig, ax = plt.subplots(figsize=(10, 4))
-    ax.plot(test_plot["date"], test_plot["Actual"], label="Actual", linewidth=2)
-    ax.plot(test_plot["date"], test_plot["Prediction"], label="Prediction", linewidth=1)
-    ax.set_xlabel("Date")
-    ax.set_ylabel("Gold Price")
-    ax.legend()
-    ax.grid(True)
-    st.pyplot(fig)
-
-    st.subheader("Metrik Model")
-    st.markdown(
-        "Final test set metrics dari notebook:"
-        f" MAE = {NOTEBOOK_TEST_METRICS['MAE']},"
-        f" RMSE = {NOTEBOOK_TEST_METRICS['RMSE']},"
-        f" R² = {NOTEBOOK_TEST_METRICS['R2']}"
+    st.subheader("Actual vs Prediction — Model Terbaik")
+    st.line_chart(
+        test_predictions.set_index("date")[["actual", "prediction"]].rename(
+            columns={"actual": "Aktual", "prediction": "Prediksi"}
+        ),
+        use_container_width=True,
     )
-    computed_metrics = compute_metrics(test[SELECTED_TARGET].values, test_plot["Prediction"].values)
 
-    metric_col1, metric_col2, metric_col3 = st.columns(3)
-    metric_col1.metric("MAE", f"{computed_metrics['MAE']:.6f}")
-    metric_col2.metric("RMSE", f"{computed_metrics['RMSE']:.6f}")
-    metric_col3.metric("R²", f"{computed_metrics['R2']:.6f}")
+    st.subheader("Perbandingan Empat Skenario GRU")
+    display_columns = [
+        "scenario",
+        "features",
+        "time_steps",
+        "test_MAE",
+        "test_RMSE",
+        "test_MAPE",
+        "test_R2",
+    ]
+    st.dataframe(scenario_metrics.loc[:, display_columns], use_container_width=True, hide_index=True)
 
-    st.info(
-        "Model dilatih dengan Ridge alpha=10.0 pada target raw_close menggunakan pipeline feature engineering yang sama seperti di notebook."
-    )
+    with st.expander("Metodologi prediksi"):
+        st.write(
+            "Model tidak melakukan training ulang saat aplikasi dijalankan. Scaler dan model GRU yang disimpan "
+            "hanya digunakan untuk inferensi. Sequence tidak pernah melintasi bulan yang hilang, dan nilai USD/inflasi "
+            "masa depan tidak dibuat-buat."
+        )
 
 
 if __name__ == "__main__":
